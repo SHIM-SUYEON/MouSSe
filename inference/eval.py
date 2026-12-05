@@ -51,6 +51,8 @@ DEFAULT_CKPT = Path(
 N_SRC_LIST = [2, 3, 4]
 TEST_CAP = 1300
 EVAL_STEPS = 16
+LAMBDA_SCALE = 1.0
+FIXED_LAMBDA = 0.166
 MAX_FRAMES_PER_SPK = 1500
 PESQ_SR = 16000
 
@@ -66,13 +68,9 @@ DEFAULT_OUT_DIR = Path(
 
 os.makedirs(DEFAULT_OUT_DIR, exist_ok=True)
 
-def fast_euler_sample(predictor, uq_head, audio, steps=16, alpha=1.5,
-                      lambda_max=2.0, use_uq_guidance=True, condition=None,
-                      lambda_scale=None):
-    """ODE Euler sampler.
-
-    A lambda scale enables guidance based only on conditional uncertainty.
-    """
+def fast_euler_sample(predictor, uq_head, audio, steps=16,
+                      lambda_max=2.0, use_uq_guidance=True, condition=None):
+    """ODE Euler sampler with unit scaling of conditional uncertainty."""
     device = audio.device
     batch_size = audio.shape[0]
     z = torch.randn_like(audio)
@@ -86,7 +84,7 @@ def fast_euler_sample(predictor, uq_head, audio, steps=16, alpha=1.5,
                 t_batch = torch.full((batch_size,), i * dt, device=device, dtype=audio.dtype)
                 v_cond = predictor(audio=audio, noise=z, times=t_batch, condition=condition)
 
-                if use_uq_guidance and lambda_scale is not None:
+                if use_uq_guidance:
                     v_uncond = predictor(audio=audio_empty, noise=z, times=t_batch)
                     log_s_cond = uq_head(audio=audio, noise=z, times=t_batch)
                     log_s_uncond = uq_head(audio=audio_empty, noise=z, times=t_batch)
@@ -97,30 +95,15 @@ def fast_euler_sample(predictor, uq_head, audio, steps=16, alpha=1.5,
                     sigma_cond_sum = sc if sigma_cond_sum is None else sigma_cond_sum + sc
                     sigma_uncond_sum = su if sigma_uncond_sum is None else sigma_uncond_sum + su
                     lambda_star = torch.clamp(
-                        sigma_cond.mean(dim=-1, keepdim=True) * lambda_scale,
+                        sigma_cond.mean(dim=-1, keepdim=True) * LAMBDA_SCALE,
                         max=lambda_max,
                     )
                     if i == 0:
                         print(f"lambda_star step0  mean={lambda_star.mean():.3f}  max={lambda_star.max():.3f}  frac_clamped={(lambda_star >= lambda_max).float().mean():.3f}", flush=True)
                     v_guided = v_cond + (v_cond - v_uncond) * lambda_star
-                elif use_uq_guidance:
-                    # Adaptive guidance weight
-                    v_uncond = predictor(audio=audio_empty, noise=z, times=t_batch)
-                    log_s_uncond = uq_head(audio=audio, noise=z, times=t_batch)
-                    log_s_cond = uq_head(audio=audio, noise=z, times=t_batch, condition=condition)
-                    sigma_uncond = torch.exp(log_s_uncond)
-                    sigma_cond = torch.exp(log_s_cond)
-                    sc = sigma_cond.float()
-                    sigma_cond_sum = sc if sigma_cond_sum is None else sigma_cond_sum + sc
-                    num = torch.sum(sigma_uncond * sigma_cond - sigma_cond ** 2, dim=-1, keepdim=True)
-                    den = torch.sum((sigma_cond - sigma_uncond) ** 2, dim=-1, keepdim=True).clamp(min=1e-8)
-                    lambda_star = torch.clamp(num / den, min=0.0, max=lambda_max)
-                    if i == 0:
-                        print(f"lambda_star step0  mean={lambda_star.mean():.3f}  max={lambda_star.max():.3f}  frac_clamped={( lambda_star >= lambda_max).float().mean():.3f}", flush=True)
-                    v_guided = v_cond + (v_cond - v_uncond) * lambda_star
                 else:
                     v_uncond = predictor(audio=audio_empty, noise=z, times=t_batch)
-                    v_guided = v_cond + (v_cond - v_uncond) * alpha
+                    v_guided = v_cond + (v_cond - v_uncond) * FIXED_LAMBDA
                 z = z + v_guided.float() * dt
     sigma_cond_mean = sigma_cond_sum / steps if sigma_cond_sum is not None else None
     sigma_uncond_mean = sigma_uncond_sum / steps if sigma_uncond_sum is not None else None
@@ -137,8 +120,7 @@ def _snr_val(preds: torch.Tensor, target: torch.Tensor) -> float:
     return 10.0 * math.log10(max(signal, 1e-8) / noise)
 
 def _eval_loop(backbone, uq_head, test_loaders, device,
-               out_dir=None, save_wav=False, ablation='full', eval_steps=None,
-               lambda_scale=None):
+               out_dir=None, save_wav=False, ablation='full', eval_steps=None):
     """Run evaluation and return metric accumulators."""
 
     _ABLATION_VALID = ("full", "no_uq", "no_entropy")
@@ -147,10 +129,10 @@ def _eval_loop(backbone, uq_head, test_loaders, device,
     use_uq_guidance = (ablation != "no_uq")
     print(f"\n{'='*70}")
     print(f"  ABLATION MODE : {ablation.upper()}")
-    if use_uq_guidance and lambda_scale is not None:
-        print(f"  UQ guidance   : YES — λ*=σ_cond×{lambda_scale} (diet/UQ-only formula, max={2.0})")
+    if use_uq_guidance:
+        print(f"  UQ guidance   : YES — λ*=clamp(mean(σ_cond)×{LAMBDA_SCALE}, max=2.0)")
     else:
-        print(f"  UQ guidance   : {'YES — λ* adaptive (num/den)' if use_uq_guidance else 'NO  — fixed α=1.5'}")
+        print(f"  UQ guidance   : NO  — fixed λ={FIXED_LAMBDA}")
     print(f"  Entropy loss  : {'separate no-entropy checkpoint' if ablation == 'no_entropy' else 'standard training'}")
     print(f"{'='*70}\n")
 
@@ -208,9 +190,8 @@ def _eval_loop(backbone, uq_head, test_loaders, device,
             mix_input = norm_cond.to(dtype=torch.bfloat16)
             sep_spec, sigma_cond_mean, sigma_uncond_mean = fast_euler_sample(
                 backbone, uq_head, mix_input,
-                steps=(eval_steps or EVAL_STEPS), alpha=1.5, lambda_max=2.0,
+                steps=(eval_steps or EVAL_STEPS), lambda_max=2.0,
                 use_uq_guidance=use_uq_guidance,
-                lambda_scale=lambda_scale,
             )
 
             sep_flat = sep_spec.detach()[0].to(torch.float32)
@@ -298,6 +279,7 @@ def _eval_loop(backbone, uq_head, test_loaders, device,
                         t_spec = t_vec.view(spec_shape)[:src_mel_frames]
                         with torch.no_grad():
                             wav_p = do_vocoder(p_spec, vocoder, device)
+                            # Reconstruct the clean target mel to obtain the waveform reference.
                             wav_t = do_vocoder(t_spec, vocoder, device)
                     except Exception as e:
                         print(f"  [Vocoder] error spk={pi}: {e}")
@@ -320,7 +302,8 @@ def _eval_loop(backbone, uq_head, test_loaders, device,
                         wav_t_n.pow(2).mean().sqrt().item() >= _MIN_RMS
                     )
 
-                    # SI-SDRi and SDRi against the mixture baseline
+                    # For SI-SDRi, SDRi, and ESTOIi, score both the separated waveform
+                    # and the original mixture against the same vocoder-resynthesized target.
                     if has_speech and wav_mix is not None:
                         try:
                             tgt_len = wav_t_n.shape[-1]
@@ -518,7 +501,6 @@ def _single_gpu_eval(ckpt_path, args, gpu_id, out_dir):
         backbone, uq_head, test_loaders, device,
         out_dir=str(out_dir), save_wav=args.save_wav,
         ablation=args.ablation, eval_steps=getattr(args, 'steps', None),
-        lambda_scale=getattr(args, 'lambda_scale', None),
     )
 
 
@@ -548,7 +530,7 @@ def main():
                         help=(
                             "Ablation mode:\n"
                             "  full          — UQ guidance (λ* adaptive)          [full model]\n"
-                            "  no_uq         — no UQ guidance (fixed α=1.5)        [same ckpt]\n"
+                            f"  no_uq         — no UQ guidance (fixed λ={FIXED_LAMBDA})      [same ckpt]\n"
                             "  no_entropy    — UQ guidance, separate no-entropy    [no-entropy ckpt]\n"
                         ))
     parser.add_argument("--cap", default=TEST_CAP, type=int,
@@ -559,11 +541,6 @@ def main():
                         help="Save separated and mixture wav files under out_dir/wav/")
     parser.add_argument("--steps", type=int, default=None,
                         help=f"ODE Euler steps (default: EVAL_STEPS={EVAL_STEPS})")
-    parser.add_argument("--lambda-scale", type=float, default=None, dest="lambda_scale",
-                        help=(
-                            "Enable diet/UQ-only guidance formula: λ*=clamp(σ_cond.mean×scale, max=2.0). "
-                            "Typical value: 5.0  (matches training default lambda_scale=5.0)"
-                        ))
     args = parser.parse_args()
 
     ckpt_path = Path(args.ckpt)
