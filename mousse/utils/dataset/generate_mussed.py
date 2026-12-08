@@ -1,3 +1,4 @@
+import argparse
 import os
 import json
 import random
@@ -16,44 +17,17 @@ MAX_MIX_DUR_SEC = 15.0
 TARGET_SR = 16000
 OVERLAP_OPTIONS = [0.0, 0.25, 0.50, 0.75, 1.00]
 
-# Dataset roots
-libri_dir = "/data/LibriTTS-R/LibriTTS_R/"
-kor_train_dir = "/data/korean-speech/014.multispeaker_audio_data/01.data/1.Training/"
-kor_val_dir = "/data/korean-speech/014.multispeaker_audio_data/01.data/2.Validation/"
-output_base_dir = "/data/MuSSeD-EnKo/"
-
-# Paths derived from the dataset roots.
-output_train = os.path.join(output_base_dir, "train")
-output_dev = os.path.join(output_base_dir, "dev")
-output_test = os.path.join(output_base_dir, "test")
-libri_meta_path = os.path.join(libri_dir, "SPEAKERS.txt")
-
 KOR_PATH_MAP = {
      "train": ("/label/VL1/1.VL/1.VL/", "/raw/VS1/1.VS/1.VS/"),
     "dev": ("/label/VL5/1.VL5/1.VL5/", "/raw/VS5/1.VS5/1.VS5/"),
     "test": ("/label/TL10/1.TL/1.TL/", "/raw/TS10/1.TS10/1.TS10/"),
 }
 
-KOR_LABEL_ROOT = {
-    "train": os.path.join(kor_val_dir, "label/VL1"),
-    "dev": os.path.join(kor_val_dir, "label/VL5"),
-    "test":  os.path.join(kor_train_dir, "label/TL10"),
-}
-
 KOR_KEY_MAP = {
-    "TransLabelText": "transcription", "OrgLabelText": "org_label_text",
-    "RefinedLabelText": "refined_label_text", "ModifyLabelText": "modify_label_text",
-    "TextCategory": "text_category", "SpeakerName": "speaker_name",
-    "Gender": "gender", "Age": "age",
-    "Region": "region", "Dialect": "dialect",
-    "Emotion": "emotion", "Sensitivity": "sensitivity",
-    "RecordingEnviron": "recording_environ", "NoiseEnviron": "noise_environ",
-    "RecordingDevice": "recording_device", "SamplingRate": "sampling_rate",
-    "NumberOfBit": "number_of_bit", "ByteOrder": "byte_order",
-    "EncodingLaw": "encoding_law", "NumberOfChannel": "number_of_channel",
-    "SignalToNoiseRatio": "snr", "Language": "language",
-    "DataCategory": "data_category", "Distributor": "distributor",
-    "QualityStatus": "quality_status", "SpeechStart": "speech_start",
+    "TransLabelText": "transcription",
+    "SpeakerName": "speaker_name",
+    "Gender": "gender",
+    "SpeechStart": "speech_start",
     "SpeechEnd": "speech_end",
 }
 
@@ -83,7 +57,6 @@ def parse_libri_tsv_data(libri_dir):
                     if len(row) >= 6:
                         utt_id = row[0].strip()
                         tsv_lookup[utt_id] = {
-                            "aligned": "true" if row[3].lower() == 'true' else "false",
                             "speech_start": float(row[4]),
                             "speech_end": float(row[5]),
                         }
@@ -105,18 +78,10 @@ def index_libri_dataset(libri_dir, spk_metadata_map):
         spk_id = parts[-3]
         utt_id = Path(norm_path).stem.replace(".normalized", "")
 
-        try:
-            base_idx = parts.index("LibriTTS-R")
-            original_file_id = "/" + os.path.join(*parts[base_idx + 2:]).replace(".normalized.txt", "")
-        except ValueError:
-            original_file_id = utt_id
-
         with open(norm_path, 'r', encoding='utf-8') as f:
             transcription = f.read().strip()
-        with open(orig_path, 'r', encoding='utf-8') as f:
-            org_label_text = f.read().strip()
 
-        tsv  = tsv_lookup.get(utt_id, {"aligned": "false", "speech_start": 0.0, "speech_end": None})
+        tsv  = tsv_lookup.get(utt_id, {"speech_start": 0.0, "speech_end": None})
         info = spk_metadata_map.get(spk_id, {"gender": "Unknown", "name": "Unknown"})
 
         utterances.append({
@@ -126,19 +91,15 @@ def index_libri_dataset(libri_dir, spk_metadata_map):
             "language": "ENG",
             "audio_path": wav_path,
             "transcription": transcription,
-            "org_label_text": org_label_text,
-            "aligned": tsv["aligned"],
             "speech_start": tsv["speech_start"],
             "speech_end": tsv["speech_end"],
-            "original_file_id": original_file_id,
             "file_stem": f"EN_{utt_id}",
         })
 
     return utterances
 
-def index_korean_dataset(setting):
+def index_korean_dataset(setting, label_root):
     label_sub, raw_sub = KOR_PATH_MAP[setting]
-    label_root = KOR_LABEL_ROOT[setting]
 
     utterances = []
     for json_path in glob.glob(os.path.join(label_root, "**", "*.json"), recursive=True):
@@ -153,17 +114,6 @@ def index_korean_dataset(setting):
             parent_folder = parts[-2]
             spk_id = parent_folder.split("_")[0]
 
-            try:
-                if "1.Training" in parts:
-                    base_idx = parts.index("1.Training")
-                elif "2.Validation" in parts:
-                    base_idx = parts.index("2.Validation")
-                else:
-                    raise ValueError
-                original_file_id = os.path.join(*parts[base_idx:]).replace(".json", "")
-            except ValueError:
-                original_file_id = file_stem
-
             with open(json_path, 'r', encoding='utf-8') as f:
                 meta = json.load(f)
 
@@ -171,12 +121,13 @@ def index_korean_dataset(setting):
             for cat in ["기본정보", "음성정보", "전사정보", "화자정보", "환경정보", "파일정보", "기타정보"]:
                 if cat in meta:
                     for k, v in meta[cat].items():
-                        flat[KOR_KEY_MAP.get(k, k)] = v
+                        field = KOR_KEY_MAP.get(k, k)
+                        if field in KOR_KEY_MAP.values():
+                            flat[field] = v
 
             flat["speaker_id"] = spk_id
             flat["speaker_name"] = flat.get("speaker_name", "Unknown")
             flat["audio_path"] = wav_path
-            flat["original_file_id"] = original_file_id
             flat["language"] = "KOR"
             flat["file_stem"] = f"KO_{file_stem}"
 
@@ -204,12 +155,14 @@ def _filter_pool(pool, min_dur=MIN_SPK_DUR_SEC):
             result.append(u)
     return result
 
-def _load_prepare(utt):
-    audio = (AudioSegment.from_wav(utt["audio_path"])
-             .set_frame_rate(TARGET_SR)
-             .set_channels(1)
-             .set_sample_width(2))
+def _load_source(path):
+    return (AudioSegment.from_wav(path)
+            .set_frame_rate(TARGET_SR)
+            .set_channels(1)
+            .set_sample_width(2))
 
+
+def _prepare_source(utt, audio):
     sp_start = utt.get("speech_start")
     sp_end = utt.get("speech_end")
     try:
@@ -224,17 +177,19 @@ def _load_prepare(utt):
     if len(audio) == 0:
         raise ValueError(f"Empty audio after trimming: {utt['audio_path']}")
 
-    if audio.dBFS > -60.0:
-        audio = audio.apply_gain(TARGET_DBFS - audio.dBFS)
+    normalization_gain_db = TARGET_DBFS - audio.dBFS if audio.dBFS > -60.0 else 0.0
+    if normalization_gain_db:
+        audio = audio.apply_gain(normalization_gain_db)
 
     return audio
 
-def mix_speakers(selected_utterances, output_wav_path):
+def mix_speakers(selected_utterances):
     overlap_ratio = random.choice(OVERLAP_OPTIONS)
 
-    audios = [_load_prepare(u) for u in selected_utterances]
-    audios = [a.apply_gain(random.uniform(-GAIN_VARIATION_DB, GAIN_VARIATION_DB))
-              for a in audios]
+    sources = [_load_source(utt["audio_path"]) for utt in selected_utterances]
+    prepared = [_prepare_source(utt, source) for utt, source in zip(selected_utterances, sources)]
+    gains_db = [random.uniform(-GAIN_VARIATION_DB, GAIN_VARIATION_DB) for _ in prepared]
+    audios = [audio.apply_gain(gain) for audio, gain in zip(prepared, gains_db)]
 
     mixed_audio = audios[0]
     spk_timings = [(0, len(audios[0]))]
@@ -256,13 +211,11 @@ def mix_speakers(selected_utterances, output_wav_path):
         spk_timings.append((next_start_ms, next_end_ms))
         current_start_ms, current_end_ms = next_start_ms, next_end_ms
 
-    mixed_audio.export(output_wav_path, format="wav")
-
     speakers_meta = []
-    for idx, utt in enumerate(selected_utterances):
-        start_sec = round(spk_timings[idx][0] / 1000.0, 3)
-        end_sec = round(spk_timings[idx][1] / 1000.0, 3)
-        dur_sec = round((spk_timings[idx][1] - spk_timings[idx][0]) / 1000.0, 3)
+    for utt, source, gain, (start_ms, end_ms) in zip(selected_utterances, sources, gains_db, spk_timings):
+        start_sec = round(start_ms / 1000.0, 3)
+        end_sec = round(end_ms / 1000.0, 3)
+        dur_sec = round((end_ms - start_ms) / 1000.0, 3)
 
         # Original source boundaries before trimming
         raw_sp_s = utt.get("speech_start")
@@ -278,8 +231,7 @@ def mix_speakers(selected_utterances, output_wav_path):
         except (ValueError, TypeError):
             org_sp_end = org_sp_start + dur_sec
 
-        # Speech boundaries in the generated mixture
-        spk_entry = {
+        speakers_meta.append({
             "speaker_id": utt["speaker_id"],
             "speaker_name": utt.get("speaker_name", "Unknown"),
             "gender": utt.get("gender", "Unknown"),
@@ -288,26 +240,44 @@ def mix_speakers(selected_utterances, output_wav_path):
             "start_time_sec": start_sec,
             "end_time_sec": end_sec,
             "transcription": utt.get("transcription", ""),
-            "org_label_text": utt.get("org_label_text", ""),
-            "speech_start": start_sec,
-            "speech_end": end_sec,
             "org_speech_start": round(org_sp_start, 3),
             "org_speech_end": round(org_sp_end,   3),
-            "aligned": utt.get("aligned", "false"),
-            "original_file_id": utt.get("original_file_id", ""),
-        }
+            "FileLength": source.frame_count() / source.frame_rate,
+            "sampling_rate": str(source.frame_rate),
+            "number_of_bit": str(source.sample_width * 8),
+            "random_gain": gain,
+        })
 
-        if utt.get("language") == "KOR":
-            skip = {"audio_path", "transcription", "org_label_text", "aligned",
-                    "speech_start", "speech_end", "speaker_id", "speaker_name",
-                    "gender", "language", "file_stem"}
-            for k, v in utt.items():
-                if k not in skip:
-                    spk_entry[k] = v
+    metadata = {
+        "mixture_id": "_".join(utt["file_stem"] for utt in selected_utterances),
+        "speaker_count": len(sources),
+        "overlapped_ratio": round(overlap_ratio, 2),
+        "total_length_sec": round(len(mixed_audio) / 1000, 3),
+        "speakers": speakers_meta,
+    }
+    return mixed_audio, sources, metadata
 
-        speakers_meta.append(spk_entry)
 
-    return round(overlap_ratio, 2), round(len(mixed_audio) / 1000.0, 3), speakers_meta
+def _write_mixture(split_dir, mixed_audio, sources, mixture):
+    speaker_dir = f"{mixture['speaker_count']}spk"
+    mix_id = mixture["mixture_id"]
+    source_dir = Path("source") / speaker_dir
+    (split_dir / source_dir).mkdir(parents=True, exist_ok=True)
+    raw_dir = split_dir / speaker_dir / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    metadata_dir = split_dir / speaker_dir / "metadata"
+    metadata_dir.mkdir(parents=True, exist_ok=True)
+    speakers = []
+    for idx, (source, speaker) in enumerate(zip(sources, mixture["speakers"]), start=1):
+        wav_path = source_dir / f"{mix_id}_s{idx}.wav"
+        with (split_dir / wav_path).open("wb") as out:
+            source.export(out, format="wav")
+        speakers.append({**speaker, "wav_path": wav_path.as_posix()})
+    with (raw_dir / f"{mix_id}.wav").open("wb") as out:
+        mixed_audio.export(out, format="wav")
+    with (metadata_dir / f"{mix_id}.json").open("w", encoding="utf-8") as out:
+        json.dump({**mixture, "speakers": speakers}, out, ensure_ascii=False, indent=4)
+
 
 def _lang_combos(num_spk):
     return [["ENG"] * e + ["KOR"] * (num_spk - e) for e in range(num_spk + 1)]
@@ -323,20 +293,29 @@ def _sample_speaker_first(groups, n):
     return [random.choice(groups[spk]) for spk in chosen_speakers]
 
 def main():
+    parser = argparse.ArgumentParser(description="Generate MuSSeD mixtures from LibriTTS-R and Korean speech.")
+    parser.add_argument("--libritts-root", type=Path, required=True,
+                        help="LibriTTS-R root with SPEAKERS.txt and the train-clean-100, dev-clean and test-clean directories")
+    parser.add_argument("--korean-train-root", type=Path, required=True,
+                        help="Korean corpus training root with label/TL10 and raw/TS10")
+    parser.add_argument("--korean-validation-root", type=Path, required=True,
+                        help="Korean corpus validation root with label/VL1, label/VL5, raw/VS1 and raw/VS5")
+    parser.add_argument("--output-dir", type=Path, required=True)
+    args = parser.parse_args()
     random.seed(RANDOM_SEED)
 
     print("Indexing LibriTTS-R speaker metadata...")
-    spk_gender_map = load_libri_speakers(libri_meta_path)
+    spk_gender_map = load_libri_speakers(args.libritts_root / "SPEAKERS.txt")
 
     print("Indexing English recordings (train / dev / test)...")
-    en_train_pool = index_libri_dataset(os.path.join(libri_dir, "train-clean-100"), spk_gender_map)
-    en_dev_pool = index_libri_dataset(os.path.join(libri_dir, "dev-clean"),       spk_gender_map)
-    en_test_pool  = index_libri_dataset(os.path.join(libri_dir, "test-clean"),      spk_gender_map)
+    en_train_pool = index_libri_dataset(args.libritts_root / "train-clean-100", spk_gender_map)
+    en_dev_pool = index_libri_dataset(args.libritts_root / "dev-clean", spk_gender_map)
+    en_test_pool = index_libri_dataset(args.libritts_root / "test-clean", spk_gender_map)
 
     print("Indexing Korean recordings (train: VS1 / dev: VS5 / test: TS10)...")
-    ko_train_pool = index_korean_dataset("train")  # VS1 — 81 speakers
-    ko_dev_pool   = index_korean_dataset("dev")    # VS5 — 61 speakers
-    ko_test_pool  = index_korean_dataset("test")   # TS10 — 50 speakers
+    ko_train_pool = index_korean_dataset("train", args.korean_validation_root / "label/VL1")
+    ko_dev_pool = index_korean_dataset("dev", args.korean_validation_root / "label/VL5")
+    ko_test_pool = index_korean_dataset("test", args.korean_train_root / "label/TL10")
 
     print("Filtering pools by minimum speech duration...")
     en_train_pool = _filter_pool(en_train_pool)
@@ -368,20 +347,17 @@ def main():
     print(f"  KO : {len(ko_train_grp):>6} / {len(ko_dev_grp):>5} / {len(ko_test_grp):>5}")
 
     split_cfg = {
-        "train": (output_train, en_train_grp, ko_train_grp, 10000),
-        "dev":   (output_dev,   en_dev_grp,   ko_dev_grp,    1300),
-        "test":  (output_test,  en_test_grp,  ko_test_grp,   1300),
+        "train": (en_train_grp, ko_train_grp, 10000),
+        "dev": (en_dev_grp, ko_dev_grp, 1300),
+        "test": (en_test_grp, ko_test_grp, 1300),
     }
 
     for num_spk in [2, 3, 4]:
         folder_name = f"{num_spk}spk"
         combos = _lang_combos(num_spk)
 
-        for split_type, (target_base, en_grp, ko_grp, target_n) in split_cfg.items():
-            raw_dir  = os.path.join(target_base, folder_name, "raw")
-            json_dir = os.path.join(target_base, folder_name, "json")
-            os.makedirs(raw_dir,  exist_ok=True)
-            os.makedirs(json_dir, exist_ok=True)
+        for split_type, (en_grp, ko_grp, target_n) in split_cfg.items():
+            target_base = args.output_dir / split_type
 
             print(f"\n[{split_type.upper()} | {folder_name}] Generating {target_n} mixtures "
                   f"(seed={RANDOM_SEED})...")
@@ -408,42 +384,23 @@ def main():
 
                 random.shuffle(selected)
 
-                mix_id = "_".join(u["file_stem"] for u in selected)
-                output_wav  = os.path.join(raw_dir,  f"{mix_id}.wav")
-                output_json = os.path.join(json_dir, f"{mix_id}.json")
-
                 try:
-                    overlap_ratio, total_dur, speakers_meta = mix_speakers(selected, output_wav)
-
-                    if not (MIN_MIX_DUR_SEC <= total_dur <= MAX_MIX_DUR_SEC):
-                        if os.path.exists(output_wav):
-                            os.remove(output_wav)
-                        continue
-
-                    metadata = {
-                        "mixture_id": mix_id,
-                        "speaker_count": num_spk,
-                        "overlapped_ratio": overlap_ratio,
-                        "total_length_sec": total_dur,
-                        "speakers": speakers_meta,
-                    }
-                    with open(output_json, 'w', encoding='utf-8') as f:
-                        json.dump(metadata, f, ensure_ascii=False, indent=4)
-
-                    generated += 1
-                    if generated % 500 == 0 or generated == target_n:
-                        print(f"  {generated:>5}/{target_n}  (attempts so far: {attempts})")
-
+                    mixed_audio, sources, metadata = mix_speakers(selected)
                 except Exception:
-                    if os.path.exists(output_wav):
-                        os.remove(output_wav)
                     continue
+                if not MIN_MIX_DUR_SEC <= metadata["total_length_sec"] <= MAX_MIX_DUR_SEC:
+                    continue
+
+                _write_mixture(target_base, mixed_audio, sources, metadata)
+                generated += 1
+                if generated % 500 == 0 or generated == target_n:
+                    print(f"  {generated:>5}/{target_n}  (attempts so far: {attempts})")
 
             if generated < target_n:
                 print(f"  WARNING: Only generated {generated}/{target_n} "
                       f"(pool too small or too many duration rejections)")
 
-    print(f"\nDone. Output: {output_base_dir}")
+    print(f"\nDone. Output: {args.output_dir}")
 
 if __name__ == "__main__":
     main()

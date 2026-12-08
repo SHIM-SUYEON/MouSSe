@@ -4,8 +4,9 @@
 flow-matching speech separator with a per-frame uncertainty (UQ) head and
 adaptive UQ-guided classifier-free guidance.
 
-This repository contains the code needed to train and evaluate the
-model reported in the paper.
+This repository contains the MOUSSE training and evaluation code for
+English–Korean (bilingual) MuSSeD. The separator is evaluated with a known
+speaker count and supports mixtures of two, three, and four speakers.
 
 ## Examples
 
@@ -34,6 +35,7 @@ MOUSSE/
 │       └── dataset/
 │           ├── mussed.py
 │           ├── generate_mussed.py
+│           ├── generate_scp.py
 │           └── scp/
 ├── training/
 │   └── train.py
@@ -60,36 +62,50 @@ required the first time evaluation runs.
 
 ## Data
 
-Training and evaluation read Kaldi-style `.scp` manifests, one line per audio
-file. The test-set manifests ship in
-[mousse/utils/dataset/scp/](mousse/utils/dataset/scp/):
+Training and evaluation read local WAVs from `.scp` manifests, with one path
+per line. Mixture manifests are included in
+[mousse/utils/dataset/scp/](mousse/utils/dataset/scp/).
 
 ```
 scp/<N>spk/
   tt_mix_clean.scp   # mixtures; tt test, cv dev, tr train
-  tt_s1.scp ...      # per-source targets
+  tt_s1.scp ...      # supply one matching source manifest per speaker
 ```
 
-The paths inside the manifests point to the private MUSSED mixture set
-(`/data/...`). Reproduction on another machine requires regenerated mixtures
-and updated paths in the `.scp` files or an `scp_dir` setting/symlink that
-resolves those locations.
+Generate matching mixture and source manifests from local WAV paths and JSON
+metadata. Use the bundled mixture manifests to preserve the benchmark order.
+
+```bash
+python mousse/utils/dataset/generate_scp.py \
+    --audio-root /path/to/mussed \
+    --mix-scp-dir mousse/utils/dataset/scp \
+    --out-dir /path/to/scp
+```
+
+Use the same `--audio-root` and pass the generated directory as `--scp-dir`
+when training or evaluating. Omit `--mix-scp-dir` to enumerate mixtures in
+`<split>/<N>spk/raw/` by filename. The generator reads JSONs from
+`<split>/<N>spk/metadata/` by default. For metadata downloaded from
+[Hugging Face](https://huggingface.co/datasets/syshim/MuSSeD-EnKo), pass
+`--metadata-root /path/to/snapshot` to use its `<N>spk/metadata/<split>/` layout.
+Each `wav_path` is relative to the split directory under `--audio-root`.
 
 ### Regenerating the mixtures
 
-MUSSED is built from LibriTTS-R (English) and Korean multi-speaker
-corpus by [mousse/utils/dataset/generate_mussed.py](mousse/utils/dataset/generate_mussed.py).
-The `Dataset paths` block at the top of the script defines the source and
-output locations. Mixture generation runs from the repository root:
+Generate MuSSeD from LibriTTS-R and the Korean multi-speaker corpus using
+[generate_mussed.py](mousse/utils/dataset/generate_mussed.py).
 
 ```bash
-python mousse/utils/dataset/generate_mussed.py
+python mousse/utils/dataset/generate_mussed.py \
+    --libritts-root /path/to/libritts-r \
+    --korean-train-root /path/to/korean/training \
+    --korean-validation-root /path/to/korean/validation \
+    --output-dir /path/to/mussed
 ```
 
-It writes `<N>spk/{raw,json}/` — the mixture `.wav` files plus a per-mixture
-metadata `.json` (speakers, overlap ratio, timings). Regenerate the `.scp`
-manifests from those outputs or update the paths in the shipped `.scp` files.
-Requires `pydub` + `ffmpeg`.
+The generator writes mixture WAVs under `<split>/<N>spk/raw/`, JSON metadata
+in the Hugging Face format under `<split>/<N>spk/metadata/`, and the matching
+source WAVs under `<split>/source/<N>spk/`. Generation requires PyDub and FFmpeg.
 
 ## Configuration
 
@@ -105,12 +121,13 @@ of truth for both training and evaluation:
 | norm_mean / norm_std | -5.6395 / 5.0133 |
 | transformer | 24 layers, 16 heads, dim 1024, ffn 4096 |
 
-Evaluation seeds Python's RNG with `random.seed(42)`.
+Evaluation seeds with the default `random.seed(42)`.
 
 ## Training
 
 ```bash
-python training/train.py
+python training/train.py --scp-dir /path/to/scp --audio-root /path/to/mussed \
+    --checkpoint /path/to/backbone.pt
 ```
 
 > Note: `training/train.py` pins `CUDA_VISIBLE_DEVICES = "0"`. Change this value when selecting another GPU.
@@ -118,15 +135,20 @@ python training/train.py
 
 ## Evaluation
 
-Set the checkpoint path before running the driver from the repository root.
-The driver uses one GPU and runs each evaluation sequentially. The `GPU`
-setting in `inference/eval.sh` selects the device.
+Run the driver from the repository root with the `CKPT` environment variable.
 
-Or call the evaluator directly:
+```bash
+CKPT=/path/to/mousse-checkpoint.pt bash inference/eval.sh main \
+    --scp-dir /path/to/scp --audio-root /path/to/mussed
+```
+
+Or call the evaluator directly.
 
 ```bash
 python inference/eval.py \
     --ckpt /path/to/mousse-checkpoint.pt \
+    --scp-dir /path/to/scp \
+    --audio-root /path/to/mussed \
     --gpu 0 --cap 1300 \
     --out results/
 ```

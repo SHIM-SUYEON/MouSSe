@@ -32,7 +32,7 @@ from tqdm import tqdm
 from mousse.configs import config
 from mousse.models import AudioFlow, UncertaintyHead
 
-from mousse.utils.dataset import make_dataset
+from mousse.utils.dataset import add_dataset_arguments, make_dataset
 from mousse.models.patches import apply_forward_patches
 from mousse.utils.vocoder import get_vocoder, do_vocoder
 from mousse.utils.signal import rms_normalize
@@ -59,9 +59,6 @@ PESQ_SR = 16000
 # Long sequences are truncated at MAX_FRAMES_PER_SPK; no duration-based skip.
 MAX_MIX_DURATION = float("inf")
 
-# Threshold for detecting active speech frames in the target mel spectrogram.
-ACTIVE_THRESH = 1e-4
-
 DEFAULT_OUT_DIR = Path(
     "./results"
 )
@@ -79,7 +76,7 @@ def fast_euler_sample(predictor, uq_head, audio, steps=16,
     sigma_cond_sum = None
     sigma_uncond_sum = None
     with torch.no_grad():
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
             for i in range(steps):
                 t_batch = torch.full((batch_size,), i * dt, device=device, dtype=audio.dtype)
                 v_cond = predictor(audio=audio, noise=z, times=t_batch, condition=condition)
@@ -120,7 +117,8 @@ def _snr_val(preds: torch.Tensor, target: torch.Tensor) -> float:
     return 10.0 * math.log10(max(signal, 1e-8) / noise)
 
 def _eval_loop(backbone, uq_head, test_loaders, device,
-               out_dir=None, save_wav=False, ablation='full', eval_steps=None):
+               out_dir=None, save_wav=False, ablation='full', eval_steps=None,
+               estoi_mixture="vocoded"):
     """Run evaluation and return metric accumulators."""
 
     _ABLATION_VALID = ("full", "no_uq", "no_entropy")
@@ -133,7 +131,9 @@ def _eval_loop(backbone, uq_head, test_loaders, device,
         print(f"  UQ guidance   : YES — λ*=clamp(mean(σ_cond)×{LAMBDA_SCALE}, max=2.0)")
     else:
         print(f"  UQ guidance   : NO  — fixed λ={FIXED_LAMBDA}")
-    print(f"  Entropy loss  : {'separate no-entropy checkpoint' if ablation == 'no_entropy' else 'standard training'}")
+    print(f"  Checkpoint     : {'without padding-boundary weighting' if ablation == 'no_entropy' else 'standard training'}")
+    print("  Speaker count  : supplied by the mixture manifest")
+    print(f"  Waveform mode  : vocoded targets, reference-duration crop, ESTOIi mixture={estoi_mixture}")
     print(f"{'='*70}\n")
 
     backbone.eval()
@@ -146,6 +146,8 @@ def _eval_loop(backbone, uq_head, test_loaders, device,
     sdr_m = SignalDistortionRatio(filter_length=1, zero_mean=False).to(device)
 
     vocoder = get_vocoder(device)
+    if vocoder is None:
+        raise RuntimeError("BigVSAN failed to load. Waveform evaluation requires a vocoder.")
     if out_dir is not None:
         os.makedirs(out_dir, exist_ok=True)
 
@@ -180,14 +182,13 @@ def _eval_loop(backbone, uq_head, test_loaders, device,
             T_per_spk = single_cond.shape[1] // n_src
             if T_per_spk > MAX_FRAMES_PER_SPK:
                 T_per_spk = MAX_FRAMES_PER_SPK
-                seq_len = T_per_spk * n_src
-                single_cond = single_cond[:, :seq_len, :]
-                single_target = single_target[:, :seq_len, :]
+                single_cond = single_cond.unflatten(1, (n_src, -1))[:, :, :T_per_spk].flatten(1, 2)
+                single_target = single_target.unflatten(1, (n_src, -1))[:, :, :T_per_spk].flatten(1, 2)
 
             # Build conditioning
             norm_cond = (single_cond - config.audio.norm_mean) / config.audio.norm_std
-
-            mix_input = norm_cond.to(dtype=torch.bfloat16)
+            stem = Path(mix_paths[0]).stem
+            mix_input = norm_cond.to(dtype=torch.bfloat16 if device.type == "cuda" else torch.float32)
             sep_spec, sigma_cond_mean, sigma_uncond_mean = fast_euler_sample(
                 backbone, uq_head, mix_input,
                 steps=(eval_steps or EVAL_STEPS), lambda_max=2.0,
@@ -195,11 +196,10 @@ def _eval_loop(backbone, uq_head, test_loaders, device,
             )
 
             sep_flat = sep_spec.detach()[0].to(torch.float32)
-            tgt_flat = single_target[0].to(torch.float32)
-            cond_flat = single_cond[0].to(torch.float32)
-
             denorm_sep = sep_flat * config.audio.norm_std + config.audio.norm_mean
             denorm_sep = torch.nan_to_num(denorm_sep, nan=0.0, posinf=1.0, neginf=-1.0)
+            tgt_flat = single_target[0].to(torch.float32)
+            cond_flat = single_cond[0].to(torch.float32)
             denorm_tgt = tgt_flat
 
             pred_slots = [denorm_sep[s*T_per_spk:(s+1)*T_per_spk, :].flatten() for s in range(n_src)]
@@ -219,7 +219,6 @@ def _eval_loop(backbone, uq_head, test_loaders, device,
                 dur_skip_cnt += 1
                 continue
             lang, gender, overlap = _categorize(meta)
-            stem = Path(mix_paths[0]).stem
 
             # Mixture waveform for SI-SDRi and output
             sample_dir = wav_dir / stem if wav_dir is not None else None
@@ -228,12 +227,13 @@ def _eval_loop(backbone, uq_head, test_loaders, device,
                 mix_wav_raw, mix_sr_raw = torchaudio.load(mix_paths[0])
                 if mix_sr_raw != sr:
                     mix_wav_raw = torchaudio.functional.resample(mix_wav_raw, mix_sr_raw, sr)
-                wav_mix = mix_wav_raw.mean(0).to(device)
+                mix_wav_mono = mix_wav_raw.mean(0, keepdim=True)
+                wav_mix = mix_wav_mono[0].to(device)
                 if sample_dir is not None:
                     sample_dir.mkdir(parents=True, exist_ok=True)
-                    torchaudio.save(str(sample_dir / "mix.wav"), mix_wav_raw.mean(0, keepdim=True).cpu(), sr)
+                    torchaudio.save(str(sample_dir / "mix.wav"), mix_wav_mono, sr)
             except Exception as e:
-                print(f"  [WAV] mix load error: {e}")
+                print(f"  [WAV] mix load or save error: {e}")
 
             # Increment sample counters
             nsrc_acc[n_src]["n_samples"] += 1
@@ -247,6 +247,7 @@ def _eval_loop(backbone, uq_head, test_loaders, device,
                 "lang": lang, "gender": gender,
                 "overlap": f"{overlap}%" if overlap else None,
             }
+            mix_vocoder_cache = {}
 
             # Accumulate per speaker slot
             for pi, ti in zip(pred_ind, tgt_ind):
@@ -302,8 +303,7 @@ def _eval_loop(backbone, uq_head, test_loaders, device,
                         wav_t_n.pow(2).mean().sqrt().item() >= _MIN_RMS
                     )
 
-                    # For SI-SDRi, SDRi, and ESTOIi, score both the separated waveform
-                    # and the original mixture against the same vocoder-resynthesized target.
+                    # Score the estimate and the baseline against the vocoded reference.
                     if has_speech and wav_mix is not None:
                         try:
                             tgt_len = wav_t_n.shape[-1]
@@ -318,6 +318,8 @@ def _eval_loop(backbone, uq_head, test_loaders, device,
                             sisdri_val = sisdr_sep - sisdr_mix
                             if not (math.isnan(sisdri_val) or math.isinf(sisdri_val)):
                                 spk_rec["sisdri"] = round(sisdri_val, 4)
+                                spk_rec["si_sdr_output"] = round(sisdr_sep, 4)
+                                spk_rec["si_sdr_mixture"] = round(sisdr_mix, 4)
                                 _acc_add(nsrc_acc[n_src], sisdri=sisdri_val)
                                 if lang and lang in LANG_CATS: _acc_add(cat_acc[n_src]["lang"][lang], sisdri=sisdri_val)
                                 if gender and gender in GENDER_CATS: _acc_add(cat_acc[n_src]["gender"][gender], sisdri=sisdri_val)
@@ -338,23 +340,35 @@ def _eval_loop(backbone, uq_head, test_loaders, device,
                     # ESTOI improvement over the mixture baseline
                     if has_speech and wav_p_n.shape[-1] >= int(sr * 0.5):
                         try:
-                            estoi_sep_val = estoi_m(wav_p_n, wav_t_n).item()
-                            if not (math.isnan(estoi_sep_val) or math.isinf(estoi_sep_val)):
-                                if wav_mix is not None:
-                                    tgt_w_len = wav_t_n.shape[-1]
-                                    mix_for_stoi = wav_mix[:tgt_w_len]
-                                    if mix_for_stoi.shape[-1] < tgt_w_len:
-                                        mix_for_stoi = F.pad(mix_for_stoi, (0, tgt_w_len - mix_for_stoi.shape[-1]))
-                                    mix_stoi_n = rms_normalize(mix_for_stoi)
-                                    if mix_stoi_n.shape[-1] >= int(sr * 0.5):
-                                        estoi_mix_val = estoi_m(mix_stoi_n, wav_t_n).item()
-                                        estoii_val = estoi_sep_val - estoi_mix_val
-                                        if not (math.isnan(estoii_val) or math.isinf(estoii_val)):
-                                            spk_rec["estoii"] = round(estoii_val, 4)
-                                            _acc_add(nsrc_acc[n_src], estoii=estoii_val)
-                                            if lang and lang in LANG_CATS: _acc_add(cat_acc[n_src]["lang"][lang], estoii=estoii_val)
-                                            if gender and gender in GENDER_CATS: _acc_add(cat_acc[n_src]["gender"][gender], estoii=estoii_val)
-                                            if overlap and overlap in OVERLAP_CATS: _acc_add(cat_acc[n_src]["overlap"][overlap], estoii=estoii_val)
+                            if estoi_mixture == "vocoded":
+                                if src_mel_frames not in mix_vocoder_cache:
+                                    mix_vocoder_cache[src_mel_frames] = do_vocoder(
+                                        cond_flat[:src_mel_frames], vocoder, device
+                                    )
+                                baseline = mix_vocoder_cache[src_mel_frames]
+                            else:
+                                baseline = wav_mix
+                            if baseline is None:
+                                record[spk_key] = spk_rec
+                                continue
+                            length = min(wav_p.numel(), wav_t.numel(), baseline.numel())
+                            if length < int(sr * 0.5):
+                                record[spk_key] = spk_rec
+                                continue
+                            estoi_target = rms_normalize(wav_t[:length])
+                            with warnings.catch_warnings():
+                                warnings.simplefilter("error", RuntimeWarning)
+                                estoi_sep_val = estoi_m(rms_normalize(wav_p[:length]), estoi_target).item()
+                                estoi_mix_val = estoi_m(rms_normalize(baseline[:length]), estoi_target).item()
+                            if all(-1 <= score <= 1 for score in (estoi_sep_val, estoi_mix_val)):
+                                estoii_val = estoi_sep_val - estoi_mix_val
+                                spk_rec["estoii"] = round(estoii_val, 4)
+                                spk_rec["estoi_output"] = round(estoi_sep_val, 4)
+                                spk_rec["estoi_mixture"] = round(estoi_mix_val, 4)
+                                _acc_add(nsrc_acc[n_src], estoii=estoii_val)
+                                if lang and lang in LANG_CATS: _acc_add(cat_acc[n_src]["lang"][lang], estoii=estoii_val)
+                                if gender and gender in GENDER_CATS: _acc_add(cat_acc[n_src]["gender"][gender], estoii=estoii_val)
+                                if overlap and overlap in OVERLAP_CATS: _acc_add(cat_acc[n_src]["overlap"][overlap], estoii=estoii_val)
                         except Exception as e:
                             print(f"  [ESTOIi] error spk={pi}: {e}")
 
@@ -381,7 +395,7 @@ def _eval_loop(backbone, uq_head, test_loaders, device,
 
 
 # Checkpoint loading 
-def load_checkpoint(ckpt_path, device):
+def load_checkpoint(ckpt_path, device, require_uq=True):
     try:
         torch.serialization.add_safe_globals([np.core.multiarray.scalar])
     except AttributeError:
@@ -408,6 +422,8 @@ def load_checkpoint(ckpt_path, device):
     if "uq_head" in ckpt:
         uq_head.load_state_dict(ckpt["uq_head"])
         print("[CKPT] UQ head loaded")
+    elif require_uq:
+        raise KeyError("Adaptive guidance requires trained 'uq_head' weights in the checkpoint")
 
     return backbone, uq_head
 
@@ -419,7 +435,10 @@ def _save_results(results, out_dir, ckpt_path, args):
 
     per_sample = results.pop("per_sample", [])
     # Metrics kept per speaker slot.
-    KEEP_SPK = ("sisdri", "sdri", "estoii", "uq_sigma_mean")
+    KEEP_SPK = (
+        "sisdri", "sdri", "estoii", "uq_sigma_mean",
+        "si_sdr_output", "si_sdr_mixture", "estoi_output", "estoi_mixture",
+    )
     per_sample_trim = []
     for rec in per_sample:
         out = {k: rec.get(k) for k in ("stem", "n_src", "lang", "gender", "overlap")}
@@ -454,23 +473,40 @@ def _save_results(results, out_dir, ckpt_path, args):
         json.dump(uq_json_records, f, indent=2)
     print(f"[EVAL] Per-sample uncertainty JSON saved to {uq_json_path}  ({len(uq_json_records)} records)")
 
-    results_path = out_dir / "test_metrics_analyze.json"
-    results["checkpoint"] = str(ckpt_path)
-    results["ablation"] = args.ablation
-    results["cap"] = args.cap
+    results_path = out_dir / f"{args.split}_metrics_analyze.json"
+    results.update(_run_metadata(ckpt_path, args))
+    results["metric_protocol"] = {
+        "reference": "BigVSAN reconstruction of the cropped clean target mel",
+        "sisdri_sdri_baseline": "original mixture waveform on the reference interval",
+        "estoii_baseline": f"{args.estoi_mixture} mixture",
+        "scoring_window": "frame-zero prefix from reference file duration, before vocoding",
+        "assignment": "mel SI-SNR",
+        "aggregation": "macro-average of per-speaker-count source means",
+    }
     with open(results_path, "w") as f:
         json.dump(results, f, indent=2)
     print(f"[EVAL] Aggregate results saved to {results_path}")
 
 
+def _run_metadata(ckpt_path, args):
+    return {
+        "checkpoint": str(ckpt_path), "ablation": args.ablation, "split": args.split,
+        "cap": args.cap, "seed": args.seed, "steps": args.steps or EVAL_STEPS,
+        "speaker_count": "provided by the per-speaker-count mixture manifest",
+        "gamma": LAMBDA_SCALE if args.ablation != "no_uq" else None,
+        "fixed_lambda": FIXED_LAMBDA if args.ablation == "no_uq" else None,
+    }
+
+
 def _build_test_loaders(args):
-    """Build test loaders for each speaker count."""
+    """Build the requested split for each known speaker count."""
     test_loaders = {}
     for n in N_SRC_LIST:
-        ds = make_dataset(setting=f"mussed{n}", cache_path="/tmp", subset="test")
+        ds = make_dataset(setting=f"mussed{n}", cache_path=None, subset=args.split,
+                          scp_base_dir=args.scp_dir, audio_root=args.audio_root)
         n_total = len(ds)
         n_use = min(args.cap, n_total)
-        indices = list(range(n_use))[:TEST_CAP + 1]
+        indices = range(n_use)
         ds_use = Subset(ds, indices)
         test_loaders[n] = DataLoader(
             ds_use, batch_size=1, shuffle=False,
@@ -488,9 +524,10 @@ def _single_gpu_eval(ckpt_path, args, gpu_id, out_dir):
 
     apply_forward_patches()
     print(f"[EVAL] Loading {ckpt_path}  ablation={args.ablation}")
-    backbone, uq_head = load_checkpoint(ckpt_path, device)
+    backbone, uq_head = load_checkpoint(ckpt_path, device, require_uq=args.ablation != "no_uq")
+    torch.manual_seed(args.seed)
 
-    print(f"\n[EVAL] Building test loaders (cap={args.cap} per n_src)...")
+    print(f"\n[EVAL] Building {args.split} loaders (cap={args.cap} per n_src)...")
     test_loaders = _build_test_loaders(args)
 
     out_dir = Path(out_dir)
@@ -501,6 +538,7 @@ def _single_gpu_eval(ckpt_path, args, gpu_id, out_dir):
         backbone, uq_head, test_loaders, device,
         out_dir=str(out_dir), save_wav=args.save_wav,
         ablation=args.ablation, eval_steps=getattr(args, 'steps', None),
+        estoi_mixture=args.estoi_mixture,
     )
 
 
@@ -519,7 +557,7 @@ def _eval_one_ckpt(ckpt_path, args, gpu_id, out_dir):
 # Entry point 
 def main():
     parser = argparse.ArgumentParser(
-        description="Evaluate the MUSSE separation model on the MUSSED test set."
+        description="Evaluate MOUSSE on MuSSeD using vocoder-resynthesized targets."
     )
     parser.add_argument("--ckpt", default=str(DEFAULT_CKPT),
                         help="Path to .pt checkpoint, OR a directory to evaluate all .pt files inside")
@@ -534,14 +572,21 @@ def main():
                             "  no_entropy    — UQ guidance, separate no-entropy    [no-entropy ckpt]\n"
                         ))
     parser.add_argument("--cap", default=TEST_CAP, type=int,
-                        help="Max test samples per n_src")
+                        help="Maximum mixtures per speaker count")
+    parser.add_argument("--split", choices=("dev", "test"), default="test")
+    add_dataset_arguments(parser)
     parser.add_argument("--out", default=None,
                         help="Output directory (default: DEFAULT_OUT_DIR)")
     parser.add_argument("--save-wav", action="store_true",
-                        help="Save separated and mixture wav files under out_dir/wav/")
+                        help="Also save cropped predictions from the vocoder-reference scorer")
+    parser.add_argument("--estoi-mixture", choices=("vocoded", "original"), default="vocoded",
+                        help="Mixture baseline for legacy ESTOIi (default: vocoded, as in the archived paper run)")
+    parser.add_argument("--seed", type=int, default=42, help="PyTorch sampling seed")
     parser.add_argument("--steps", type=int, default=None,
                         help=f"ODE Euler steps (default: EVAL_STEPS={EVAL_STEPS})")
     args = parser.parse_args()
+    if args.cap < 1 or (args.steps is not None and args.steps < 1):
+        parser.error("--cap and --steps must be positive")
 
     ckpt_path = Path(args.ckpt)
 

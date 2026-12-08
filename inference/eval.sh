@@ -4,7 +4,7 @@ set -euo pipefail
 
 # Paths 
 SCRIPT="$(dirname "$0")/eval.py"
-CKPT="/data/MOUSSE/mousse-checkpoint.pt"
+CKPT="${CKPT:-./mousse/mousse-checkpoint.pt}"
 OUT_BASE="results/mousse_uq"
 LOG_DIR="logs/mousse_uq_1300"
 
@@ -26,7 +26,7 @@ run_adaptive() {
     _run "$LOG_DIR/main_adaptive_1_0.log" \
         --ckpt "$CKPT" \
         --gpu "$GPU" --cap "$CAP_MAIN" \
-        --out "$OUT_BASE/main_adaptive_1_0"
+        --out "$OUT_BASE/main_adaptive_1_0" "$@"
 }
 
 run_main() {
@@ -40,9 +40,9 @@ run_main() {
     _run "$LOG_BB" \
         --ckpt "$CKPT" --ablation no_uq \
         --gpu "$GPU" --cap "$CAP_MAIN" \
-        --out "$OUT_BASE/main_backbone"
+        --out "$OUT_BASE/main_backbone" "$@"
 
-    run_adaptive
+    run_adaptive "$@"
 
     echo "[main] backbone + adaptive_1.0 done."
 }
@@ -68,21 +68,22 @@ print_summary() {
 
 # Entry point 
 MODE="${1:-all}"
+if [[ $# -gt 0 ]]; then shift; fi
 
 case "$MODE" in
     main|all)
-        run_main
+        run_main "$@"
         print_summary
         ;;
     adaptive)
-        run_adaptive
+        run_adaptive "$@"
         print_summary
         ;;
     summary)
         print_summary
         ;;
     *)
-        echo "Usage: bash $0 [main|adaptive|summary|all]"
+        echo "Usage: bash $0 [main|adaptive|summary|all] [evaluator options]"
         exit 1
         ;;
 esac

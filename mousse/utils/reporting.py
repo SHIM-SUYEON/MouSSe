@@ -45,18 +45,16 @@ def _merge_acc(dst, src):
 
 def _avg(acc, metric):
     s, n = acc[metric], acc[f"n_{metric}"]
-    if n > 0:
-        return s / n 
-    else:
-        float("nan")
+    return s / n if n else float("nan")
 
 def _load_meta(mix_path):
     """Load language, gender, overlap, and duration metadata."""
     p = Path(mix_path)
-    json_path = p.parent.parent / "json" / (p.stem + ".json")
+    json_path = p.parent.parent / "metadata" / f"{p.stem}.json"
     try:
-        with open(json_path) as f:
-            d = json.load(f)
+        if not json_path.is_file():
+            json_path = p.parent.parent / "json" / json_path.name
+        d = json.loads(json_path.read_text(encoding="utf-8"))
         langs = [s["language"] for s in d["speakers"]]  # "ENG" or "KOR"
         genders = [s["gender"] for s in d["speakers"]]  # "Male" or "Female"
         durations = [float(s.get("length_sec", 0.0)) for s in d["speakers"]]

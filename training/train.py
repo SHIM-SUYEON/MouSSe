@@ -11,6 +11,7 @@ import time
 import math
 import random
 import gc
+import argparse
 from itertools import permutations
 from pathlib import Path
 from typing import Dict, Optional, Any
@@ -34,12 +35,12 @@ from torchmetrics.audio import (
 
 from mousse.configs import config
 from mousse.models import AudioFlow, UncertaintyHead
-from mousse.utils.dataset import make_dataset
+from mousse.utils.dataset import _LOCAL_SCP_BASE, add_dataset_arguments, make_dataset
 from mousse.models.patches import apply_forward_patches
 from mousse.utils.vocoder import get_vocoder, do_vocoder
 
 # Paths
-PRETRAINED_BACKBONE_PATH = Path(
+BACKBONE_PATH = Path(
     "./MOUSSE/checkpoint/backbone.01.pt"
 )
 SAVE_PATH = Path(
@@ -86,6 +87,7 @@ train_project = "mousse"
 
 # Loss functions
 def pit_mse_loss(pred, target, n_src, mask=None):
+    """Minimize the batch MSE over source permutations."""
     B, L, D = pred.shape
     T = L // n_src
     pred_slots = [pred[:, s*T:(s+1)*T, :] for s in range(n_src)]
@@ -113,6 +115,10 @@ def pit_mse_loss(pred, target, n_src, mask=None):
 
 
 def pit_nll_loss(pred_mean, pred_log_sigma, target, n_src, mask=None):
+    """Minimize batch Gaussian NLL with its own source permutation.
+
+    The velocity and scale stay paired within each predicted slot.
+    """
     B, L, D = pred_mean.shape
     T = L // n_src
     mean_slots = [pred_mean[:, s*T:(s+1)*T, :] for s in range(n_src)]
@@ -364,13 +370,16 @@ def _make_train_collate(base_collate, max_frames_per_spk, hop_size):
     return collate_with_crop
 
 
-def load_datasets(batch_size: int, val_cap: int = VAL_SAMPLES_PER_NSRC):
+def load_datasets(batch_size: int, val_cap: int = VAL_SAMPLES_PER_NSRC,
+                  scp_dir=_LOCAL_SCP_BASE, audio_root="."):
     train_loaders: Dict[int, DataLoader] = {}
     val_loaders: Dict[int, DataLoader] = {}
     for n in N_SRC_LIST:
         setting = f"mussed{n}"
-        ds_tr = make_dataset(setting=setting, cache_path="/tmp", subset="train")
-        ds_va = make_dataset(setting=setting, cache_path="/tmp", subset="dev")
+        ds_tr = make_dataset(setting=setting, cache_path=None, subset="train",
+                             scp_base_dir=scp_dir, audio_root=audio_root)
+        ds_va = make_dataset(setting=setting, cache_path=None, subset="dev",
+                             scp_base_dir=scp_dir, audio_root=audio_root)
         if len(ds_va) > val_cap:
             ds_va_use = Subset(ds_va, list(range(val_cap)))
             collate_fn = ds_va.collate
@@ -401,7 +410,7 @@ def _load_pretrained_backbone(backbone, path: Path):
         backbone.load_state_dict(raw_sd)
         print(f"  Backbone loaded from key '{backbone_key}' in {path.name}")
     else:
-        print(f"[WARN] No recognised backbone key in {path.name}")
+        raise KeyError(f"No supported backbone key in {path}")
     return backbone
 
 
@@ -457,7 +466,7 @@ def run_training(
     hp: Dict[str, Any], steps: int, eval_every: int, save_every: int,
     train_loaders: dict, val_loaders: dict, device: torch.device,
     experiment_name: str, save_path: Path, accelerator=None,
-    full_eval: bool = False, pretrained_path: Optional[Path] = None,
+    full_eval: bool = False, pretrained_path: Optional[Path] = BACKBONE_PATH,
 ) -> float:
     try:
         torch.serialization.add_safe_globals([np.core.multiarray.scalar])
@@ -467,9 +476,9 @@ def run_training(
     backbone = AudioFlow(config).to(device)
     uq_head = UncertaintyHead(config).to(device)
 
-    init_path = pretrained_path or PRETRAINED_BACKBONE_PATH
-    if Path(init_path).exists():
-        _load_pretrained_backbone(backbone, Path(init_path))
+    if pretrained_path is not None:
+        _load_pretrained_backbone(backbone, Path(pretrained_path))
+    pretrained_origin = str(pretrained_path) if pretrained_path is not None else None
 
     backbone.train()
     uq_head.train()
@@ -510,6 +519,7 @@ def run_training(
             if resume_path.exists():
                 print(f"Auto-resuming from {resume_path}")
                 ckpt = torch.load(str(resume_path), map_location="cpu", weights_only=False)
+                pretrained_origin = ckpt.get("pretrained_backbone")
                 raw_bb = backbone if accelerator is None else accelerator.unwrap_model(backbone)
                 raw_uq = uq_head  if accelerator is None else accelerator.unwrap_model(uq_head)
                 raw_bb.load_state_dict(ckpt.get("backbone", raw_bb.state_dict()))
@@ -584,17 +594,18 @@ def run_training(
                     noise_state = ((1.0 - (1.0 - sigma) * t_bcast) * source_noise + t_bcast * norm_target)
                     vel_target = norm_target - (1.0 - sigma) * source_noise
 
-                    # Entropy map: up-weight frames near speaker turn transitions
+                    # The loader pads waveforms before log-mel and batches after it.
+                    # Acoustic silence passes this mask; zero-valued batch padding does not.
                     with torch.no_grad():
-                        act = (flow_target_flat.abs().sum(dim=-1) > 1e-5).float()
-                        diff = torch.zeros_like(act)
-                        diff[:, 1:] = (act[:, 1:] - act[:, :-1]).abs()
-                        entropy_map = F.max_pool1d(
+                        valid = loss_mask.float()
+                        diff = torch.zeros_like(valid)
+                        diff[:, 1:] = (valid[:, 1:] - valid[:, :-1]).abs()
+                        near_padding = F.max_pool1d(
                             diff.unsqueeze(1), kernel_size=15, stride=1, padding=7
                         ).squeeze(1)
-                    loss_weight = loss_mask.float() * (1.0 + 1.0 * entropy_map)
+                    loss_weight = valid * (1.0 + near_padding)
 
-                    # Backbone: entropy-weighted PIT MSE
+                    # Backbone: padding-boundary-weighted PIT MSE
                     predicted = backbone(audio=norm_cond, noise=noise_state, times=times_raw)
                     bb_loss = pit_mse_loss(predicted, vel_target, n_src, mask=loss_weight)
 
@@ -618,6 +629,7 @@ def run_training(
 
                 sync = accelerator.sync_gradients if accelerator is not None else True
                 if sync:
+                    # One norm rescales both networks' gradients after backpropagation.
                     params_to_clip = list(backbone.parameters()) + list(uq_head.parameters())
                     if accelerator is not None:
                         accelerator.clip_grad_norm_(params_to_clip, clip_norm)
@@ -685,6 +697,7 @@ def run_training(
                             "scheduler": _warmup.state_dict(),
                             "plateau": _plateau.state_dict() if _plateau is not None else {},
                             "hp": hp,
+                            "pretrained_backbone": pretrained_origin,
                         }, str(best_path), _use_new_zipfile_serialization=False)
                         accelerator.print(f"[BEST] SI-SNRi={best_si_snri:.2f} dB at step {step} -> {best_path}")
 
@@ -720,6 +733,7 @@ def run_training(
                         "scheduler": _warmup.state_dict(),
                         "plateau": _plateau.state_dict() if _plateau is not None else {},
                         "hp": hp,
+                        "pretrained_backbone": pretrained_origin,
                     }, str(last_path), _use_new_zipfile_serialization=False)
                     pbar.write(f"Step {step}: SI-SNRi={si_snri:.2f} dB  eval_loss={cur_loss:.4f}")
                     accelerator.print(f"[LAST] Step {step} -> {last_path}")
@@ -740,6 +754,7 @@ def run_training(
                             "step": step,
                             "best_si_snri": float(best_si_snri),
                             "optimizer": optim.state_dict(),
+                            "pretrained_backbone": pretrained_origin,
                         }, str(best_path), _use_new_zipfile_serialization=False)
                         print(f"[BEST] mel-SI-SNRi={best_si_snri:.2f} dB -> {best_path}")
 
@@ -753,6 +768,16 @@ def run_training(
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Train MOUSSE on the MuSSeD train split.")
+    add_dataset_arguments(parser)
+    initialization = parser.add_mutually_exclusive_group()
+    initialization.add_argument("--checkpoint", type=Path, default=BACKBONE_PATH,
+                                help="Checkpoint used to initialize the backbone")
+    initialization.add_argument("--from-scratch", action="store_true")
+    args = parser.parse_args()
+    pretrained_path = None if args.from_scratch else args.checkpoint
+    if pretrained_path is not None and not pretrained_path.is_file():
+        parser.error(f"Pretrained backbone not found: {pretrained_path}")
     try:
         torch.serialization.add_safe_globals([np.core.multiarray.scalar])
     except AttributeError:
@@ -772,7 +797,7 @@ def main():
     torch.backends.cudnn.allow_tf32 = True
 
     accelerator.print("Loading datasets...")
-    train_loaders, val_loaders = load_datasets(batch_size=4)
+    train_loaders, val_loaders = load_datasets(batch_size=4, scp_dir=args.scp_dir, audio_root=args.audio_root)
 
     hyperparameters = HYPERPARAM
     accelerator.print(f"\nUsing HPs: {hyperparameters}")
@@ -784,7 +809,8 @@ def main():
     run_training(
         hp=hyperparameters, steps=FULL_STEPS, eval_every=FULL_EVAL_EV, save_every=FULL_SAVE_EV,
         train_loaders=train_loaders, val_loaders=val_loaders, device=device,
-        experiment_name=EXPERIMENT, save_path=SAVE_PATH, accelerator=accelerator, full_eval=True, pretrained_path=PRETRAINED_BACKBONE_PATH,
+        experiment_name=EXPERIMENT, save_path=SAVE_PATH, accelerator=accelerator,
+        full_eval=True, pretrained_path=pretrained_path,
     )
     accelerator.end_training()
     accelerator.print("\nTraining complete!")
